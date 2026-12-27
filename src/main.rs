@@ -1,46 +1,81 @@
-pub mod login;
-pub mod scrape;
-pub mod utils;
+mod login;
+mod scrape;
+mod serve;
+mod utils;
 
 use chromiumoxide::{Browser, BrowserConfig};
 use dotenvy::dotenv_override;
 use futures::StreamExt;
-use std::{env, fs};
+use std::{env, fs, path::PathBuf, time::Duration};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = dotenv_override();
 
-    let email = env::var("EMAIL")?;
-    let ck_pass = env::var("COMICSKINGDOM_PASSWORD")?;
-    let gc_pass = env::var("GOCOMICS_PASSWORD")?;
+    let email = env::var("EMAIL").map_err(|_| "EMAIL is not set in the environment or .env")?;
+    let password = env::var("COMICSKINGDOM_PASSWORD")
+        .map_err(|_| "COMICSKINGDOM_PASSWORD is not set in the environment or .env")?;
 
-    let profile_dir = env::temp_dir().join("comical_chrome_profile");
-    let _ = fs::remove_dir_all(&profile_dir);
+    let profile_dir = PathBuf::from(
+        env::var("COMICAL_PROFILE_DIR").unwrap_or_else(|_| ".chrome_profile_seed".into()),
+    );
+    fs::create_dir_all(&profile_dir)?;
+    let profile_dir = fs::canonicalize(&profile_dir).unwrap_or(profile_dir);
 
-    let headless = true;
+    for lock in [
+        "SingletonLock",
+        "SingletonCookie",
+        "SingletonSocket",
+        "DevToolsActivePort",
+    ] {
+        let _ = fs::remove_file(profile_dir.join(lock));
+    }
 
-    let mut cfg = BrowserConfig::builder()
+    let headed = matches!(
+        env::var("COMICAL_HEADED").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes")
+    );
+    eprintln!(
+        "Starting Chrome ({}, profile {})",
+        if headed { "headed" } else { "headless" },
+        profile_dir.display()
+    );
+
+    let mut builder = BrowserConfig::builder()
         .user_data_dir(&profile_dir)
-        .arg("--no-sandbox")
-        .arg("--disable-dev-shm-usage");
-    cfg = if headless {
-        cfg.arg("--headless=new")
-    } else {
-        cfg.with_head()
-    };
+        .window_size(1920, 1080)
+        .new_headless_mode()
+        .no_sandbox()
+        .arg("--disable-dev-shm-usage")
+        .arg("--disable-gpu")
+        .arg("--disable-blink-features=AutomationControlled")
+        .arg("--lang=en-US,en");
+    if headed {
+        builder = builder.with_head();
+    }
 
-    let (browser, mut handler) = Browser::launch(cfg.build()?).await?;
-    let task = tokio::spawn(async move { while let Some(_) = handler.next().await {} });
+    let (mut browser, mut handler) = Browser::launch(builder.build()?).await?;
+    let handler_task = tokio::spawn(async move { while handler.next().await.is_some() {} });
 
-    let gc_login = "https://account.gocomics.com/amub2c.onmicrosoft.com/b2c_1a_gc_signinsignout_policies/oauth2/v2.0/authorize?client_id=6cf955a1-f547-4eb9-aa62-f069cabf6ead&scope=https%3A%2F%2Famub2c.onmicrosoft.com%2Fapi%2Fdemo.read%20https%3A%2F%2Famub2c.onmicrosoft.com%2Fapi%2Fdemo.write%20https%3A%2F%2Famub2c.onmicrosoft.com%2Fapi%2Fuser_impersonation%20offline_access%20openid&response_type=code&redirect_uri=https%3A%2F%2Fwww.gocomics.com%2Fapi%2Fauth%2Fcallback%2Fazureb2c&domain_hint=signin&referrer_url=https%3A%2F%2Fwww.gocomics.com%2F";
-    let _ = login::login(&browser, "https://comicskingdom.com/login", &email, &ck_pass).await;
-    let _ = login::login(&browser, gc_login, &email, &gc_pass).await;
+    eprintln!("Logging in...");
+    match login::login(
+        &browser,
+        "https://comicskingdom.com/login",
+        &email,
+        &password,
+    )
+    .await
+    {
+        Ok(true) => eprintln!("Login OK"),
+        Ok(false) => eprintln!("Warning: login did not complete"),
+        Err(e) => eprintln!("Warning: login failed: {e}"),
+    }
 
     let comics = scrape::full_scrape(&browser).await?;
-    println!("{:#?}", comics);
 
-    drop(browser);
-    let _ = task.await;
+    let _ = browser.close().await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), handler_task).await;
+
+    serve::serve_comics(comics).await?;
     Ok(())
 }

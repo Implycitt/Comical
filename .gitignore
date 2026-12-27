@@ -1,5 +1,5 @@
 /target
-
-# misc scraping and env
 .env
 targets.txt
+.chrome_profile_seed/
+comics.html
